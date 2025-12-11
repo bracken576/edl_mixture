@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edl-mixture"
+version = "0.2.0"
+description = "Evidential Deep Learning and Mixture of Experts EDL for PyTorch"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [
+    {name = "Bracken Sant", email = "bracken576@outlook.com"}
+]
+maintainers = [
+    {name = "Bracken Sant", email = "bracken576@outlook.com"}
+]
+keywords = [
+    "deep-learning",
+    "uncertainty-quantification",
+    "evidential-deep-learning",
+    "mixture-of-experts",
+    "pytorch",
+    "machine-learning"
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: OS Independent",
+]
+
+dependencies = [
+    "torch>=1.9.0",
+    "numpy>=1.19.0",
+    "matplotlib>=3.3.0",
+    "seaborn>=0.11.0",
+    "scipy>=1.5.0",
+    "tqdm>=4.50.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=6.0",
+    "pytest-cov>=2.0",
+    "black>=22.0",
+    "flake8>=4.0",
+    "mypy>=0.950",
+]
+docs = [
+    "sphinx>=4.0",
+    "sphinx-rtd-theme>=1.0",
+    "sphinx-autodoc-typehints>=1.12",
+]
+examples = [
+    "torchvision>=0.10.0",
+    "jupyter>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/bracken576/edl-mixture"
+Repository = "https://github.com/bracken576/edl-mixture"
+"Bug Tracker" = "https://github.com/bracken576/edl-mixture/issues"
+
+[tool.setuptools]
+packages = ["edl_mixture"]
+
+[tool.setuptools.package-data]
+edl_mixture = ["py.typed"]
+
+[tool.black]
+line-length = 100
+target-version = ['py38', 'py39', 'py310']
+include = '\.pyi?$'
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.mypy]
+python_version = "3.8"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
