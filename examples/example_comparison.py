@@ -130,7 +130,8 @@ def main():
         model=base_model_mixture,
         num_classes=num_classes,
         quantile=quantile,
-        evidence_func='relu'
+        evidence_func='relu',
+        copy_weights=False,
     )
     
     mixture_loss_fn = MixtureEDLLoss(

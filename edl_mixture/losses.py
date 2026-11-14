@@ -1,17 +1,25 @@
 """
-Loss functions for EDL and MixtureEDL - IMPROVED VERSION
+Loss functions for EDL and MixtureEDL - N-Expert Version
 
-Key improvements:
-1. Auxiliary loss now includes full EDL regularization (critical fix)
-2. Diversity loss uses gradual annealing (stability improvement)
+Supports arbitrary number of experts (N >= 2).
 
-Includes KL divergence annealing and warmup scheduling.
+Key features:
+1. Auxiliary loss with full EDL regularization for all N experts
+2. Pairwise diversity loss across all expert pairs, either uniform (v0.2
+   behaviour, default) or uncertainty-weighted (v0.3 behaviour)
+3. Diversity annealing tied to gate_start_epoch
+4. Collapse prevention for all N experts in learned routing
+
+Reproducibility: with num_experts=2 and diversity_mode='uniform' this loss is
+numerically identical to the v0.2.0 MixtureEDLLoss that produced the
+PathMNIST / TissueMNIST / CIFAR-100 / ISIC results (see tests).
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Literal
+from typing import Optional, Literal, List
+from itertools import combinations
 
 
 class EDLLoss(nn.Module):
@@ -26,14 +34,42 @@ class EDLLoss(nn.Module):
         num_classes: int,
         annealing_step: int = 10,
         loss_type: Literal['log', 'digamma', 'mse'] = 'log',
-        lambda_edl: float = 1.0
+        lambda_edl: float = 1.0,
+        mask_true_class_kl: bool = False,
+        kl_weight: Optional[float] = None,
     ):
+        """
+        Args:
+            num_classes: Number of classes
+            annealing_step: Epochs to anneal the regulariser from 0 to 1
+            loss_type: Unused, kept for API compatibility. The classification
+                term is -log(alpha_y / S), which equals the Type-II ML loss.
+            lambda_edl: Weight of the regularisation block
+            mask_true_class_kl: Use alpha-tilde (true-class alpha set to 1)
+                in the KL term, as in Sensoy et al. 2018, so only wrong-class
+                evidence is penalised. Default False = full alpha, which is
+                what every reported result so far used.
+            kl_weight: KL coefficient. None = historical 0.01. 1/num_classes
+                gives class-count-invariant regularisation.
+        """
         super().__init__()
         self.num_classes = num_classes
         self.annealing_step = annealing_step
         self.loss_type = loss_type
         self.lambda_edl = lambda_edl
+        self.mask_true_class_kl = mask_true_class_kl
+        self.kl_weight = kl_weight
         self.current_epoch = 0
+
+    def _kl_term(self, alpha: torch.Tensor, y_one_hot: torch.Tensor) -> torch.Tensor:
+        """KL(Dir(alpha or alpha-tilde) || Dir(1)), averaged over the batch."""
+        if self.mask_true_class_kl:
+            alpha = alpha * (1.0 - y_one_hot) + y_one_hot
+        return self._kl_divergence(alpha, alpha.sum(dim=1, keepdim=True))
+
+    @property
+    def _w_kl(self) -> float:
+        return 0.01 if self.kl_weight is None else self.kl_weight
 
     def forward(
         self,
@@ -41,55 +77,36 @@ class EDLLoss(nn.Module):
         targets: torch.Tensor,
         epoch: Optional[int] = None
     ) -> dict:
-        """
-        Compute EDL loss.
-
-        Args:
-            evidence: Model output (evidence for each class) shape (B, C)
-            targets: Ground truth labels (Tensor or int/sequence)
-            epoch: Current epoch (for annealing). If None, uses self.current_epoch
-
-        Returns:
-            Dictionary containing total loss and components
-        """
         if epoch is not None:
             current_epoch = epoch
         else:
             current_epoch = self.current_epoch
 
-        # Coerce targets to tensor (long) on the same device
         if not isinstance(targets, torch.Tensor):
             targets = torch.tensor(targets, device=evidence.device)
         targets = targets.to(device=evidence.device)
         
-        # Handle MedMNIST format: (batch, 1) -> (batch,)
         if targets.dim() > 1:
             targets = targets.squeeze()
         if targets.dim() == 0:
             targets = targets.unsqueeze(0)
         targets = targets.long()
 
-        # Compute alpha (Dirichlet parameters)
         alpha = evidence + 1.0
         S = alpha.sum(dim=1, keepdim=True)
 
-        # One-hot encode targets
         y_one_hot = F.one_hot(targets, num_classes=self.num_classes).float()
 
-        # Compute classification loss (simple CE on Dirichlet mean)
         p = alpha / S
         ce_loss = -(y_one_hot * torch.log(p + 1e-12)).sum(dim=1).mean()
 
-        # Compute EDL regularization terms
-        loss_kl = self._kl_divergence(alpha, S)
+        loss_kl = self._kl_term(alpha, y_one_hot)
         wrong_mask = 1.0 - y_one_hot
         wrong_evidence = (evidence * wrong_mask).sum(dim=1).mean()
 
-        # Annealing coefficient
         annealing_coef = self._compute_annealing_coef(current_epoch)
 
-        # Total loss with 0.01 scaling (matches working implementation)
-        loss_total = ce_loss + self.lambda_edl * annealing_coef * (0.01 * loss_kl + 0.01 * wrong_evidence)
+        loss_total = ce_loss + self.lambda_edl * annealing_coef * (self._w_kl * loss_kl + 0.01 * wrong_evidence)
 
         return {
             'loss': loss_total,
@@ -100,19 +117,12 @@ class EDLLoss(nn.Module):
         }
 
     def _kl_divergence(self, alpha: torch.Tensor, S: torch.Tensor) -> torch.Tensor:
-        """
-        KL divergence between predicted Dirichlet and uniform Dirichlet.
-        
-        Formula: KL(Dir(α) || Dir(β)) where β = ones (uniform prior)
-        """
         device = alpha.device
         batch_size = alpha.shape[0]
         
-        # Prior: uniform Dirichlet with all ones
         prior_alpha = torch.ones_like(alpha, device=device)
         Sb = torch.ones(batch_size, 1, device=device, dtype=S.dtype) * self.num_classes
         
-        # KL divergence
         term = (torch.lgamma(S) - torch.lgamma(alpha).sum(dim=1, keepdim=True)) - \
                (torch.lgamma(Sb) - torch.lgamma(prior_alpha).sum(dim=1, keepdim=True))
         
@@ -121,7 +131,6 @@ class EDLLoss(nn.Module):
         return term.mean()
 
     def _compute_annealing_coef(self, epoch: int) -> float:
-        """Compute annealing coefficient for KL divergence."""
         if self.annealing_step == 0:
             return 1.0
         return float(min(1.0, float(epoch) / float(self.annealing_step)))
@@ -129,16 +138,12 @@ class EDLLoss(nn.Module):
 
 class MixtureEDLLoss(nn.Module):
     """
-    Mixture of Experts EDL loss function - IMPROVED VERSION.
-
-    Key improvements:
-    1. Auxiliary losses now use full EDL regularization (not just CE)
-    2. Diversity loss uses gradual annealing for better training stability
+    Mixture of Experts EDL loss function - N-Expert Version.
 
     Components:
     - Prediction loss (CE + EDL regularization on mixture)
-    - Auxiliary losses (FULL EDL supervision for both experts) ← IMPROVED
-    - Diversity loss (expert differentiation with annealing) ← IMPROVED
+    - Auxiliary losses (full EDL supervision for all N experts)
+    - Diversity loss (uncertainty-weighted pairwise cosine similarity across all C(N,2) pairs)
     - Routing loss (only for learned routing with gate)
     - Collapse prevention (only for learned routing with gate)
     """
@@ -146,6 +151,7 @@ class MixtureEDLLoss(nn.Module):
     def __init__(
         self,
         num_classes: int,
+        num_experts: int = 2,
         annealing_step: int = 10,
         loss_type: Literal['log', 'digamma', 'mse'] = 'log',
         lambda_edl: float = 1.0,
@@ -154,190 +160,243 @@ class MixtureEDLLoss(nn.Module):
         gate_start_epoch: int = 3,
         auxiliary_weight: float = 0.2,
         collapse_prevention_weight: float = 0.2,
-        diversity_weight: float = 0.0
+        diversity_weight: float = 0.0,
+        diversity_mode: Literal['uniform', 'uncertainty'] = 'uniform',
+        mask_true_class_kl: bool = False,
+        kl_weight: Optional[float] = None,
     ):
         """
         Args:
             num_classes: Number of classes
+            num_experts: Number of experts (>= 2)
             annealing_step: Epochs for annealing KL divergence
-            loss_type: Type of classification loss (unused, kept for compatibility)
+            loss_type: Unused (kept for API compatibility); the classification
+                term is always CE on the Dirichlet mean
             lambda_edl: Weight for EDL regularization terms
             quantile: Quantile for uncertainty-based routing target
             routing_weight: Weight for routing loss
-            gate_start_epoch: Epoch to start routing loss (only relevant with gate)
+            gate_start_epoch: Epoch to start routing loss and diversity annealing
             auxiliary_weight: Weight for auxiliary expert losses
-            collapse_prevention_weight: Weight for collapse prevention (only relevant with gate)
-            diversity_weight: Weight for diversity loss (encourages different predictions)
+            collapse_prevention_weight: Weight for collapse prevention
+            diversity_weight: Weight for diversity loss
+            diversity_mode: 'uniform' = mean pairwise cosine similarity, every
+                sample weighted equally (v0.2.0, used for all main results).
+                'uncertainty' = samples weighted by mixture uncertainty (v0.3.0,
+                used in the CIFAR-100 expert-scaling ablation).
+            mask_true_class_kl, kl_weight: see EDLLoss; applied to both the
+                mixture KL and the per-expert auxiliary losses.
         """
+        if diversity_mode not in ('uniform', 'uncertainty'):
+            raise ValueError(f"diversity_mode must be 'uniform' or 'uncertainty', got {diversity_mode!r}")
         super().__init__()
         self.num_classes = num_classes
-        self.edl_loss = EDLLoss(num_classes, annealing_step, loss_type, lambda_edl)
+        self.num_experts = num_experts
+        self.edl_loss = EDLLoss(num_classes, annealing_step, loss_type, lambda_edl,
+                                mask_true_class_kl=mask_true_class_kl, kl_weight=kl_weight)
         self.quantile = quantile
         self.routing_weight = routing_weight
         self.gate_start_epoch = gate_start_epoch
         self.auxiliary_weight = auxiliary_weight
         self.collapse_prevention_weight = collapse_prevention_weight
         self.diversity_weight = diversity_weight
+        self.diversity_mode = diversity_mode
         self.current_epoch = 0
-    
-    def _compute_diversity_loss(self, p1: torch.Tensor, p2: torch.Tensor) -> torch.Tensor:
+
+    def _compute_diversity_loss(
+        self,
+        prob_list: List[torch.Tensor],
+        evidence_list: List[torch.Tensor],
+        num_classes: int
+    ) -> torch.Tensor:
         """
-        Compute diversity loss to encourage experts to make different predictions.
-        
+        Pairwise diversity loss (mean cosine similarity) across all expert pairs.
+
+        diversity_mode='uniform': every sample weighted 1/B (v0.2.0).
+        diversity_mode='uncertainty': samples weighted by mixture uncertainty,
+            so high-uncertainty samples get strong diversity pressure and
+            confident samples contribute almost nothing (v0.3.0).
+
         Args:
-            p1: Probability predictions from expert 1 (B, C)
-            p2: Probability predictions from expert 2 (B, C)
-            
+            prob_list: List of probability tensors, each (B, C)
+            evidence_list: List of evidence tensors, each (B, C)
+            num_classes: Number of classes
+
         Returns:
-            Scalar diversity loss (lower = more diverse predictions)
+            Scalar diversity loss (lower = more diverse experts)
         """
-        # Normalize to unit vectors
-        p1_norm = F.normalize(p1, p=2, dim=1)
-        p2_norm = F.normalize(p2, p=2, dim=1)
+        if len(prob_list) < 2:
+            return torch.tensor(0.0, device=prob_list[0].device)
+
+        if self.diversity_mode == 'uniform':
+            batch = prob_list[0].shape[0]
+            weights = torch.full((batch,), 1.0 / batch, device=prob_list[0].device)
+        else:
+            # Mixture uncertainty as per-sample weights
+            avg_evidence = sum(evidence_list) / len(evidence_list)
+            alpha = avg_evidence + 1.0
+            S = alpha.sum(dim=1)                                    # (B,)
+            uncertainty = num_classes / S                            # (B,) in [0, 1]
+            weights = uncertainty / (uncertainty.sum() + 1e-12)     # normalize to sum=1
+
+        total_sim = torch.tensor(0.0, device=prob_list[0].device)
+        num_pairs = 0
         
-        # Cosine similarity between predictions
-        # High similarity (close to 1) = experts making similar predictions (BAD)
-        # Low similarity (close to 0) = experts making different predictions (GOOD)
-        cosine_sim = (p1_norm * p2_norm).sum(dim=1).mean()
+        for i, j in combinations(range(len(prob_list)), 2):
+            p_i = F.normalize(prob_list[i], p=2, dim=1)
+            p_j = F.normalize(prob_list[j], p=2, dim=1)
+            cosine_sim = (p_i * p_j).sum(dim=1)                # (B,)
+            total_sim = total_sim + (weights * cosine_sim).sum()
+            num_pairs += 1
         
-        return cosine_sim
+        return total_sim / num_pairs
 
     def forward(
         self,
-        evidence1: torch.Tensor,
-        evidence2: torch.Tensor,
+        expert_evidences: List[torch.Tensor],
         targets: torch.Tensor,
         epoch: Optional[int] = None,
         gate_probs: Optional[torch.Tensor] = None
     ) -> dict:
         """
-        Compute MixtureEDL loss.
+        Compute MixtureEDL loss for N experts.
 
         Args:
-            evidence1: Evidence from expert 1 (B, C)
-            evidence2: Evidence from expert 2 (B, C)
+            expert_evidences: List of evidence tensors, each (B, C), length N
             targets: Ground truth labels
             epoch: Current epoch (for annealing)
-            gate_probs: Optional gating probabilities for learned routing (B, 2)
+            gate_probs: Optional gating probabilities for learned routing (B, N)
 
         Returns:
             Dictionary containing total loss and components
         """
-        device = evidence1.device
+        device = expert_evidences[0].device
+        num_experts = len(expert_evidences)
 
         if epoch is not None:
             current_epoch = epoch
         else:
             current_epoch = self.current_epoch
 
-        # Coerce targets to tensor on same device
         if not isinstance(targets, torch.Tensor):
             targets = torch.tensor(targets, device=device)
         targets = targets.to(device=device)
         
-        # Handle MedMNIST format: (batch, 1) -> (batch,)
         if targets.dim() > 1:
             targets = targets.squeeze()
         if targets.dim() == 0:
             targets = targets.unsqueeze(0)
         targets = targets.long()
 
-        # Ensure internal edl_loss knows the epoch for annealing
         self.edl_loss.current_epoch = current_epoch
 
-        # Compute alphas
-        alpha1 = evidence1 + 1.0
-        alpha2 = evidence2 + 1.0
-        S1 = alpha1.sum(dim=1, keepdim=True)
-        S2 = alpha2.sum(dim=1, keepdim=True)
+        # Compute alphas and probabilities for all experts
+        alphas = []
+        probs = []
+        for ev in expert_evidences:
+            alpha = ev + 1.0
+            S = alpha.sum(dim=1, keepdim=True)
+            alphas.append(alpha)
+            probs.append(alpha / S)
 
-        # One-hot encode targets
         y_one_hot = F.one_hot(targets, num_classes=self.num_classes).float()
 
-        # Compute probabilities from experts
-        p1 = alpha1 / S1
-        p2 = alpha2 / S2
-        
         # ========================================
         # 1. PREDICTION LOSS (Mixture)
         # ========================================
         if gate_probs is not None:
-            # Learned routing mode
-            mixture_p = gate_probs[:, 0:1] * p1 + gate_probs[:, 1:2] * p2
-            mixture_alpha = gate_probs[:, 0:1] * alpha1 + gate_probs[:, 1:2] * alpha2
+            mixture_p = torch.zeros_like(probs[0])
+            mixture_alpha = torch.zeros_like(alphas[0])
+            for i in range(num_experts):
+                w = gate_probs[:, i:i+1]
+                mixture_p = mixture_p + w * probs[i]
+                mixture_alpha = mixture_alpha + w * alphas[i]
         else:
-            # Static routing mode - simple average
-            mixture_p = 0.5 * p1 + 0.5 * p2
-            mixture_alpha = 0.5 * alpha1 + 0.5 * alpha2
+            weight = 1.0 / num_experts
+            mixture_p = sum(p * weight for p in probs)
+            mixture_alpha = sum(a * weight for a in alphas)
 
         ce_loss = -(y_one_hot * torch.log(mixture_p + 1e-12)).sum(dim=1).mean()
 
-        # EDL regularization
         annealing_coef = self.edl_loss._compute_annealing_coef(current_epoch)
         
-        loss_kl = self.edl_loss._kl_divergence(mixture_alpha, mixture_alpha.sum(dim=1, keepdim=True))
+        loss_kl = self.edl_loss._kl_term(mixture_alpha, y_one_hot)
         mixture_evidence = mixture_alpha - 1.0
         wrong_mask = 1.0 - y_one_hot
         wrong_evidence = (mixture_evidence * wrong_mask).sum(dim=1).mean()
 
-        prediction_loss = ce_loss + self.edl_loss.lambda_edl * annealing_coef * (0.01 * loss_kl + 0.01 * wrong_evidence)
+        prediction_loss = ce_loss + self.edl_loss.lambda_edl * annealing_coef * (
+            self.edl_loss._w_kl * loss_kl + 0.01 * wrong_evidence)
 
         # ========================================
-        # 2. AUXILIARY EXPERT LOSSES (IMPROVED!)
+        # 2. AUXILIARY EXPERT LOSSES
         # ========================================
-        aux_dict1 = self.edl_loss(evidence1, targets, current_epoch)
-        aux_dict2 = self.edl_loss(evidence2, targets, current_epoch)
-        auxiliary_loss = aux_dict1['loss'] + aux_dict2['loss']
+        auxiliary_loss = torch.tensor(0.0, device=device)
+        aux_dicts = []
+        for ev in expert_evidences:
+            aux_dict = self.edl_loss(ev, targets, current_epoch)
+            auxiliary_loss = auxiliary_loss + aux_dict['loss']
+            aux_dicts.append(aux_dict)
 
         # ========================================
-        # 3. DIVERSITY LOSS (IMPROVED!)
+        # 3. DIVERSITY LOSS (uncertainty-weighted, annealed with gate)
         # ========================================
         if self.diversity_weight > 0:
-            diversity_loss_raw = self._compute_diversity_loss(p1, p2)
+            diversity_loss_raw = self._compute_diversity_loss(
+                probs, expert_evidences, self.num_classes
+            )
             
-            if current_epoch < 3:
-                diversity_coef = 0.0  # No diversity pressure early
+            # Anneal diversity with gate_start_epoch, matching routing schedule
+            if current_epoch < self.gate_start_epoch:
+                diversity_coef = 0.0
             elif current_epoch < 10:
-                diversity_coef = (current_epoch - 3) / 7.0  # Ramp from 0 to 1
+                diversity_coef = (current_epoch - self.gate_start_epoch) / (10 - self.gate_start_epoch)
             else:
-                diversity_coef = 1.0  # Full strength
+                diversity_coef = 1.0
             
             diversity_loss = diversity_coef * diversity_loss_raw
         else:
             diversity_loss = torch.tensor(0.0, device=device)
 
         # ========================================
-        # 4. ROUTING LOSS (only for learned routing with gate)
+        # 4. ROUTING LOSS (only for learned routing)
         # ========================================
         if gate_probs is not None and current_epoch >= self.gate_start_epoch:
-            # Compute uncertainty for routing target
             S_mixture = mixture_alpha.sum(dim=1)
             uncertainty = self.num_classes / S_mixture
 
             with torch.no_grad():
                 uncertainty_threshold = torch.quantile(uncertainty, self.quantile)
-                target_mode_0 = (uncertainty < uncertainty_threshold).float()
-                target_mode_1 = (uncertainty >= uncertainty_threshold).float()
-                routing_target = torch.stack([target_mode_0, target_mode_1], dim=1)
+                is_uncertain = (uncertainty >= uncertainty_threshold).float()
+                
+                # Confident → expert 0, uncertain → uniform over other experts
+                routing_target = torch.zeros_like(gate_probs)
+                confident_mask = (is_uncertain == 0)
+                uncertain_mask = (is_uncertain == 1)
+                
+                routing_target[confident_mask, 0] = 1.0
+                if num_experts > 1:
+                    other_weight = 1.0 / (num_experts - 1)
+                    routing_target[uncertain_mask, 1:] = other_weight
 
-            # KL divergence loss for learned routing
             log_gate_probs = torch.log(gate_probs + 1e-12)
             routing_loss = F.kl_div(log_gate_probs, routing_target, reduction='batchmean')
-            routing_ratio = float(gate_probs[:, 1].mean().item())
+            # Gate mass sent AWAY from the primary (confident) expert 0.
+            # Same meaning as v0.2.0 (gate_probs[:, 1].mean() at N=2);
+            # v0.3.0 had flipped it to gate_probs[:, 0].mean().
+            routing_ratio = float(1.0 - gate_probs[:, 0].mean().item())
         else:
-            # No gate or before gate_start_epoch - no routing loss
             routing_loss = torch.tensor(0.0, device=device)
-            routing_ratio = 0.5
+            routing_ratio = (num_experts - 1) / num_experts
 
         # ========================================
-        # 5. COLLAPSE PREVENTION (only for learned routing with gate)
+        # 5. COLLAPSE PREVENTION (all N experts)
         # ========================================
         if gate_probs is not None and current_epoch >= self.gate_start_epoch:
             mode_usage = gate_probs.mean(dim=0)
-            min_usage = 0.15
-            collapse_loss = (
-                F.relu(min_usage - mode_usage[0]) ** 2 +
-                F.relu(min_usage - mode_usage[1]) ** 2
+            min_usage = max(0.15 / num_experts * 2, 0.05)
+            collapse_loss = sum(
+                F.relu(min_usage - mode_usage[i]) ** 2
+                for i in range(num_experts)
             )
         else:
             collapse_loss = torch.tensor(0.0, device=device)
@@ -353,7 +412,7 @@ class MixtureEDLLoss(nn.Module):
             self.collapse_prevention_weight * collapse_loss
         )
 
-        return {
+        result = {
             'loss': total_loss,
             'loss_cls': ce_loss,
             'loss_kl': loss_kl,
@@ -364,3 +423,8 @@ class MixtureEDLLoss(nn.Module):
             'annealing_coef': annealing_coef,
             'routing_ratio': routing_ratio
         }
+        
+        for i, aux_dict in enumerate(aux_dicts):
+            result[f'loss_expert{i}'] = aux_dict['loss']
+        
+        return result

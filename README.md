@@ -1,191 +1,67 @@
-# EDL-Mixture v0.1.0
+# edl_mixture 0.4.0: Evidential Deep Learning with a Mixture of Experts (MEDL)
 
-**Evidential Deep Learning with Mixture of Experts**
+Convert a PyTorch classifier into an evidential (Dirichlet) model with one head (EDL)
+or N expert heads with static or learned routing (MixtureEDL / MEDL).
 
-A production-ready Python package for uncertainty-aware deep learning using Evidential Deep Learning (EDL) and Mixture of Experts (MoE) architectures.
+See [CHANGELOG.md](CHANGELOG.md) for how this version relates to the four earlier
+copies, which bugs were fixed, and what changed in the API.
 
-
-## Features
-
-- **Automatic Model Conversion**: Convert any PyTorch classifier to EDL/MixtureEDL in one line
-- **Two Routing Modes**:
-  - **Static Routing**: Simple, stable, quantile-based (default)
-  - **Learned Routing**: Adaptive gating network for complex tasks
-- **KL Annealing**: Smooth warmup for stable training
-- **Uncertainty Quantification**: Total uncertainty, aleatoric, epistemic estimates
-- **Expert Specialization**: Automatic routing of easy/hard samples
-- **Comprehensive Visualization**: Uncertainty distributions, calibration curves, expert analysis
-- **Production Ready**: Type hints, tests, examples, full documentation
-
----
-
-## Quick Start
-
-### Installation
+## Install / test
 
 ```bash
-pip install -e .
+git clone https://github.com/bracken576/edl_mixture.git
+cd edl_mixture
+pip install -e .            # Python >= 3.8, PyTorch >= 1.9
+python tests/test_basic.py   # 27 tests, no pytest needed
 ```
 
-### Basic EDL Example
-
-```python
-from edl_mixture import EDLConverter, EDLLoss, EDLTrainer
-
-# Convert any PyTorch model
-edl_model = EDLConverter.convert(your_model, num_classes=10)
-
-# Train with uncertainty
-loss_fn = EDLLoss(num_classes=10, annealing_step=10)
-trainer = EDLTrainer(edl_model, loss_fn)
-trainer.fit(train_loader, val_loader, epochs=20)
-```
-
-### MixtureEDL with Static Routing (Simple, Recommended)
+## Usage
 
 ```python
 from edl_mixture import MixtureEDLConverter, MixtureEDLLoss, MixtureEDLTrainer
 
-# Convert to MixtureEDL with static routing
-mixture_model = MixtureEDLConverter.convert(
-    your_model,
-    num_classes=10,
-    routing_mode='static',  # Simple quantile-based routing
-    quantile=0.5  # 50% to each expert
+model = MixtureEDLConverter.convert(
+    backbone, num_classes=9, num_experts=2,
+    routing_mode='learned', evidence_func='softplus',
+    copy_weights=False,            # independent expert init (see CHANGELOG)
 )
-
-# Train
-loss_fn = MixtureEDLLoss(num_classes=10, annealing_step=10, quantile=0.5)
-trainer = MixtureEDLTrainer(mixture_model, loss_fn, num_classes=10)
-trainer.fit(train_loader, val_loader, epochs=20)
-```
-
-### MixtureEDL with Learned Routing (Advanced)
-
-```python
-# Convert to MixtureEDL with learned gating network
-mixture_model = MixtureEDLConverter.convert(
-    your_model,
-    num_classes=10,
-    routing_mode='learned',  # Adaptive gating network
-    gate_hidden_dim=128,
-    quantile=0.5
-)
-
-# Train with gate warmup
 loss_fn = MixtureEDLLoss(
-    num_classes=10,
-    annealing_step=10,
-    quantile=0.5,
-    routing_weight=0.5,  # Weight for routing loss
-    gate_start_epoch=3  # Start gate after warmup
+    num_classes=9, num_experts=2, quantile=0.7,
+    auxiliary_weight=0.4, diversity_weight=1.0, routing_weight=1.0,
+    gate_start_epoch=3, collapse_prevention_weight=0.5,
+    diversity_mode='uniform',      # 'uncertainty' = v0.3 weighting
+    mask_true_class_kl=False,      # True = Sensoy et al. alpha-tilde KL
 )
-trainer = MixtureEDLTrainer(mixture_model, loss_fn, num_classes=10)
-trainer.fit(train_loader, val_loader, epochs=30)
+trainer = MixtureEDLTrainer(model, loss_fn, optimizer, num_classes=9,
+                            inference='gated')   # 'mean' | 'gated' | 'hard'
+trainer.fit(train_loader, val_loader, epochs=30, save_best='val_loss')
+
+metrics = trainer.evaluate(test_loader, return_predictions=True,
+                           compute_per_class_routing=True)
+# accuracy, ece, nll, brier, misclass_auroc, uncertainty_separation,
+# median_uncertainty_separation, expert{i}_overall_accuracy, expert2_routing_ratio, ...
+
+evs, gate = model(x)          # list of N (B, C) evidence tensors, (B, N) gate or None
 ```
 
----
+Standard EDL works the same way with `EDLConverter`, `EDLLoss` and `EDLTrainer`.
 
-## 🤔 Which Routing Mode Should I Use?
+## Choosing `inference`
 
-### Use **Static Routing** (Default) if:
-- ✅ You have a small dataset (<20k samples)
-- ✅ You want simple, stable training
-- ✅ You need interpretable routing decisions
-- ✅ You're prototyping or debugging
+| Mode | Combined evidence | Matches |
+|---|---|---|
+| `mean` (default) | uniform average of experts | every version's per-epoch validation and the Dec-2025 `evaluate()` (PathMNIST results) |
+| `gated` | gate-weighted average | the mixture the training loss optimises |
+| `hard` | one expert per sample (gate argmax / quantile rule) | May-2026 `evaluate()` / `predict()` and the notebooks' median helper |
 
-### Use **Learned Routing** if:
-- ✅ You have a large dataset (>20k samples)
-- ✅ You need maximum performance
-- ✅ Your task has complex difficulty patterns
-- ✅ You can afford hyperparameter tuning
-
-**See [ROUTING_GUIDE.md](ROUTING_GUIDE.md) for detailed comparison and best practices.**
-
----
+For a paper, pick one and use it for every metric. `gated` is the one consistent with
+the training objective. Inference only changes evaluation, never training, so one trained
+model can be evaluated under all three.
 
 ## Documentation
 
-- **[ROUTING_GUIDE.md](ROUTING_GUIDE.md)** - Complete guide on static vs learned routing
-- **[API.md](API.md)** - Full API reference with examples
-- **[QUICKSTART.md](docs/QUICKSTART.md)** - 5-minute quick start guide
-- **[examples/](examples/)** - Complete working examples:
-  - `example_edl.py` - Basic EDL on MNIST
-  - `example_mixture.py` - MixtureEDL with static routing
-  - `example_routing_comparison.py` - Compare static vs learned routing
-  - `example_comparison.py` - Full EDL vs MixtureEDL comparison
-
----
-
-## Key Concepts
-
-### Evidential Deep Learning (EDL)
-
-Traditional classifiers output probabilities. EDL outputs **evidence** for each class, which is converted to a Dirichlet distribution. This provides:
-
-- **Uncertainty quantification**: Know when the model is uncertain
-- **Better calibration**: Confidence matches actual accuracy
-- **Interpretability**: See which classes have evidence
-
-### Mixture of Experts (MoE)
-
-Instead of one model, MixtureEDL uses **two expert networks**:
-
-- **Expert 1**: Handles easy, high-confidence samples
-- **Expert 2**: Handles hard, uncertain samples
-
-This **specialization** leads to:
-- Better overall accuracy
-- Improved uncertainty estimates
-- More robust predictions
-
----
-
-## Performance
-
-Typical improvements over standard classifiers:
-
-- **Accuracy**: +0-2% on simple datasets, +2-5% on complex datasets
-- **Uncertainty Separation**: 0.2-0.4 (vs ~0 for standard classifiers)
-- **Calibration (ECE)**: 0.03-0.08 (vs 0.10-0.15 for standard)
-
-**Learned routing** typically adds:
-- **Accuracy**: +1-3% over static routing on complex tasks
-- **Training time**: 1.3x vs 1.0x for static
-
----
-
-## Requirements
-
-- Python ≥ 3.8
-- PyTorch ≥ 1.9.0
-- NumPy, Matplotlib, Seaborn, SciPy, tqdm
-
-Optional:
-- TorchVision (for examples)
-
----
-
-## Citation
-
-```bibtex
-@software{edl_mixture2024,
-  title={EDL-Mixture: Evidential Deep Learning with Mixture of Experts},
-  author={Bracken Sant},
-  year={2024},
-  url={https://github.com/bracken576/edl-mixture}
-}
-```
-
----
-
-## License
-
-MIT License - see [LICENSE](LICENSE) for details.
-
----
-
-## Contributing
-
-Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
+- [API.md](API.md): every class, argument and returned metric key
+- [ROUTING_GUIDE.md](ROUTING_GUIDE.md): static vs learned routing, the `quantile`, and how to check that routing does anything
+- [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/PACKAGE_STRUCTURE.md](docs/PACKAGE_STRUCTURE.md)
+- [examples/](examples): MNIST scripts (`pip install -e ".[examples]"`)
+- [CHANGELOG.md](CHANGELOG.md): history of the four earlier copies, fixed bugs, known limitations

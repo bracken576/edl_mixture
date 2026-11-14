@@ -2,18 +2,16 @@
 Architecture converters for EDL and MixtureEDL.
 
 Automatically converts PyTorch classifiers to use evidential outputs.
+Supports arbitrary number of experts (N >= 2) for MixtureEDL.
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Union
+from typing import Optional, Union, List
 import copy
+import warnings
 
-
-# ============================================================
-#  Feature Extractor Wrapper
-# ============================================================
 
 class FeatureExtractorWrapper(nn.Module):
     """Wraps a feature extractor with a classification head."""
@@ -28,56 +26,55 @@ class FeatureExtractorWrapper(nn.Module):
         return self.classifier(features)
 
 
-# ============================================================
-#  EDL Converter
-# ============================================================
+def _infer_feature_dim(model: nn.Module, example_input: Optional[torch.Tensor] = None) -> int:
+    """Feature size of a backbone with no final nn.Linear.
+
+    Uses model.out_dim if present, otherwise one forward pass on
+    example_input (default: a (2, 3, 28, 28) random batch, which fails for
+    1-channel or fixed-size backbones, so pass a real-shaped batch for those).
+    """
+    if hasattr(model, 'out_dim'):
+        return model.out_dim
+    test_input = example_input if example_input is not None else torch.randn(2, 3, 28, 28)
+    was_training = model.training
+    try:
+        model.eval()
+        with torch.no_grad():
+            test_output = model(test_input)
+    except Exception as e:
+        raise ValueError(
+            "Could not infer feature dimension from model; pass example_input= "
+            f"with a correctly shaped batch. Error: {e}"
+        )
+    finally:
+        model.train(was_training)
+    if test_output.dim() != 2:
+        raise ValueError("Model output must be 2D (batch_size, features)")
+    return test_output.shape[1]
+
 
 class EDLConverter:
     """Convert a standard classifier to an EDL model."""
-    
+
     @staticmethod
-    def convert(model: nn.Module, num_classes: int, evidence_func: str = 'relu') -> nn.Module:
+    def convert(model: nn.Module, num_classes: int, evidence_func: str = 'relu',
+                example_input: Optional[torch.Tensor] = None) -> nn.Module:
         edl_model = copy.deepcopy(model)
-        
         last_layer = EDLConverter._find_last_linear(edl_model)
-        
-        # If no Linear layer found, assume it's a feature extractor
+
         if last_layer is None:
-            # Check if model has out_dim attribute (feature extractor pattern)
-            if hasattr(edl_model, 'out_dim'):
-                in_features = edl_model.out_dim
-            else:
-                # Try to infer output dimension by running a test forward pass
-                try:
-                    with torch.no_grad():
-                        test_input = torch.randn(2, 3, 28, 28)  # Batch of 2, RGB, 28x28
-                        test_output = edl_model(test_input)
-                        if test_output.dim() == 2:
-                            in_features = test_output.shape[1]
-                        else:
-                            raise ValueError("Model output must be 2D (batch_size, features)")
-                except Exception as e:
-                    raise ValueError(f"Could not infer feature dimension from model. Error: {e}")
-            
-            # Add a new Linear layer to the model
+            in_features = _infer_feature_dim(edl_model, example_input)
             new_layer = nn.Linear(in_features, num_classes)
-            
-            # Wrap the model to include the new linear layer
             edl_model = FeatureExtractorWrapper(edl_model, new_layer)
         else:
-            # Standard case: replace existing final layer
             parent, attr_name = EDLConverter._get_parent_and_attr(edl_model, last_layer)
             new_layer = nn.Linear(last_layer.in_features, num_classes)
-
-            # Copy weights if dimensions match
             if last_layer.out_features == num_classes:
                 new_layer.weight.data = last_layer.weight.data.clone()
                 if last_layer.bias is not None:
                     new_layer.bias.data = last_layer.bias.data.clone()
-            
             setattr(parent, attr_name, new_layer)
         
-        # Wrap with evidence activation
         edl_model = EDLWrapper(edl_model, evidence_func)
         return edl_model
     
@@ -102,117 +99,99 @@ class EDLConverter:
         return None, None
 
 
-# ============================================================
-#  MixtureEDL Converter (FIXED)
-# ============================================================
-
 class MixtureEDLConverter:
-    """Convert a standard classifier to a MixtureEDL model with static or learned routing."""
+    """Convert a standard classifier to a MixtureEDL model with N experts."""
     
     @staticmethod
     def convert(
         model: nn.Module, 
         num_classes: int, 
+        num_experts: int = 2,
         quantile: float = 0.5,
         evidence_func: str = 'relu',
         routing_mode: str = 'static',
-        gate_hidden_dim: int = 128
+        gate_hidden_dim: int = 128,
+        example_input: Optional[torch.Tensor] = None,
+        copy_weights: bool = True
     ) -> nn.Module:
         """
-        Convert a PyTorch model to MixtureEDL.
-        
+        Convert a PyTorch model to MixtureEDL with N experts.
+
         Args:
             model: PyTorch model (classifier or feature extractor)
             num_classes: Number of output classes
-            quantile: Quantile threshold for static routing or target for learned routing
+            num_experts: Number of expert heads (>= 2)
+            quantile: Stored on the head for reference only; it does not change
+                the forward pass. The routing quantile that matters is
+                MixtureEDLLoss(quantile=...), which MixtureEDLTrainer reuses.
             evidence_func: Evidence function ('relu', 'exp', 'softplus')
-            routing_mode: 'static' (quantile-based) or 'learned' (gating network)
+            routing_mode: 'static' (equal weighting) or 'learned' (gating network)
             gate_hidden_dim: Hidden dimension for learned gating network
-        
+            example_input: Batch used to infer the feature size when the model
+                has no final nn.Linear and no out_dim attribute
+            copy_weights: If the model's final Linear already has num_classes
+                outputs, copy its weights into every expert. Note: identical
+                experts receive identical gradients under static routing and
+                never diverge (the diversity loss has zero gradient at
+                equality); with learned routing they diverge only slowly.
+
         Returns:
-            Converted MixtureEDL model
+            Model whose forward returns (list of N evidence tensors, gate_probs),
+            where gate_probs is None for static routing.
         """
-        
+        if num_experts < 2:
+            raise ValueError(f"num_experts must be >= 2, got {num_experts}")
+        if routing_mode not in ('static', 'learned'):
+            raise ValueError(f"routing_mode must be 'static' or 'learned', got {routing_mode!r}")
+
         mixture_model = copy.deepcopy(model)
-        
-        # Locate the last classifier layer
         last_layer = EDLConverter._find_last_linear(mixture_model)
-        
-        # If no Linear layer found, assume it's a feature extractor
+
         if last_layer is None:
-            # Check if model has out_dim attribute (feature extractor pattern)
-            if hasattr(mixture_model, 'out_dim'):
-                in_features = mixture_model.out_dim
-            else:
-                # Try to infer output dimension by running a test forward pass
-                try:
-                    with torch.no_grad():
-                        test_input = torch.randn(2, 3, 28, 28)
-                        test_output = mixture_model(test_input)
-                        if test_output.dim() == 2:
-                            in_features = test_output.shape[1]
-                        else:
-                            raise ValueError("Model output must be 2D (batch_size, features)")
-                except Exception as e:
-                    raise ValueError(f"Could not infer feature dimension from model. Error: {e}")
-            
-            # Create two expert heads
-            expert1 = nn.Linear(in_features, num_classes)
-            expert2 = nn.Linear(in_features, num_classes)
-            
-            # Create mixture head and wrap model
-            mixture_head = MixtureHead(expert1, expert2, num_classes, quantile, routing_mode)
+            in_features = _infer_feature_dim(mixture_model, example_input)
+
+            experts = nn.ModuleList([
+                nn.Linear(in_features, num_classes) for _ in range(num_experts)
+            ])
+            mixture_head = MixtureHead(experts, num_classes, quantile, routing_mode)
             mixture_model = FeatureExtractorWrapper(mixture_model, mixture_head)
-            
             parent = mixture_model
             attr_name = 'classifier'
         else:
-            # Standard case: replace existing final layer
             parent, attr_name = EDLConverter._get_parent_and_attr(mixture_model, last_layer)
+            experts = nn.ModuleList([
+                nn.Linear(last_layer.in_features, num_classes) for _ in range(num_experts)
+            ])
+            if copy_weights and last_layer.out_features == num_classes:
+                for expert in experts:
+                    expert.weight.data = last_layer.weight.data.clone()
+                    if last_layer.bias is not None:
+                        expert.bias.data = last_layer.bias.data.clone()
+                if routing_mode == 'static':
+                    warnings.warn(
+                        "MixtureEDLConverter: all experts were initialised from the same "
+                        "pretrained head. Under static routing they get identical gradients "
+                        "and will stay identical for the whole run. Pass copy_weights=False "
+                        "for independent expert initialisation.",
+                        stacklevel=2,
+                    )
             
-            # Create two expert heads
-            expert1 = nn.Linear(last_layer.in_features, num_classes)
-            expert2 = nn.Linear(last_layer.in_features, num_classes)
-            
-            # Optional weight copy
-            if last_layer.out_features == num_classes:
-                expert1.weight.data = last_layer.weight.data.clone()
-                expert2.weight.data = last_layer.weight.data.clone()
-                if last_layer.bias is not None:
-                    expert1.bias.data = last_layer.bias.data.clone()
-                    expert2.bias.data = last_layer.bias.data.clone()
-            
-            # Replace final layer with MixtureHead
-            mixture_head = MixtureHead(expert1, expert2, num_classes, quantile, routing_mode)
+            mixture_head = MixtureHead(experts, num_classes, quantile, routing_mode)
             setattr(parent, attr_name, mixture_head)
         
-        # Now handle routing mode - update the mixture head if needed
         if routing_mode == 'learned':
-            # For learned routing, we need to replace with LearnedMixtureHead
-            if hasattr(mixture_model, 'out_dim'):
-                in_features = mixture_model.out_dim
-            else:
-                in_features = expert1.in_features
-                
+            in_features = getattr(mixture_model, 'out_dim', experts[0].in_features)
             learned_head = LearnedMixtureHead(
-                expert1, expert2, num_classes, 
-                in_features, gate_hidden_dim, quantile
+                experts, num_classes, in_features, gate_hidden_dim, quantile
             )
-            
             if isinstance(mixture_model, FeatureExtractorWrapper):
                 mixture_model.classifier = learned_head
             else:
                 setattr(parent, attr_name, learned_head)
         
-        # Wrap model with evidential activation that handles tuple outputs
         mixture_model = EDLWrapper(mixture_model, evidence_func)
-        
         return mixture_model
 
-
-# ============================================================
-#  EDL Wrapper (FIXED for tuple outputs)
-# ============================================================
 
 class EDLWrapper(nn.Module):
     """Wrapper that applies evidence activation to model outputs."""
@@ -223,7 +202,6 @@ class EDLWrapper(nn.Module):
         self.evidence_func = evidence_func
 
     def _apply_evidence(self, logits):
-        """Applies the chosen evidence activation."""
         if self.evidence_func == 'relu':
             return torch.relu(logits)
         elif self.evidence_func == 'exp':
@@ -236,78 +214,62 @@ class EDLWrapper(nn.Module):
     def forward(self, x: torch.Tensor):
         outputs = self.model(x)
 
-        # Case 1: MixtureEDL with learned routing returns (logits1, logits2, gate_probs)
-        if isinstance(outputs, tuple) and len(outputs) == 3:
-            out1, out2, gate_probs = outputs
-            return self._apply_evidence(out1), self._apply_evidence(out2), gate_probs
-
-        # Case 2: MixtureEDL with static routing returns (logits1, logits2)
+        # MixtureEDL: (list_of_expert_outputs, gate_probs_or_None)
         if isinstance(outputs, tuple) and len(outputs) == 2:
-            out1, out2 = outputs
-            return self._apply_evidence(out1), self._apply_evidence(out2)
+            first, second = outputs
+            if isinstance(first, (list, tuple)) and len(first) > 0 and isinstance(first[0], torch.Tensor):
+                expert_outputs = [self._apply_evidence(out) for out in first]
+                return expert_outputs, second
 
-        # Case 3: Standard EDL returns single logits tensor
+        # Standard EDL: single logits tensor
+        if isinstance(outputs, torch.Tensor):
+            return self._apply_evidence(outputs)
+
         return self._apply_evidence(outputs)
 
 
-# ============================================================
-#  Mixture Head (FIXED to return both experts)
-# ============================================================
-
 class MixtureHead(nn.Module):
-    """Mixture of Experts head for MixtureEDL with static routing."""
+    """Mixture of Experts head with static routing and N experts."""
     
-    def __init__(self, expert1, expert2, num_classes, quantile=0.5, routing_mode='static'):
+    def __init__(self, experts: nn.ModuleList, num_classes: int, 
+                 quantile: float = 0.5, routing_mode: str = 'static'):
         super().__init__()
-        self.expert1 = expert1
-        self.expert2 = expert2
+        self.experts = experts
+        self.num_experts = len(experts)
         self.num_classes = num_classes
         self.quantile = quantile
         self.uncertainty_threshold = None
         self.routing_mode = routing_mode
 
     def forward(self, x):
-        """
-        Returns raw logits for both experts.
-        Evidence activation is applied in EDLWrapper.
-        """
-        out1 = self.expert1(x)
-        out2 = self.expert2(x)
-        return out1, out2
+        expert_outputs = [expert(x) for expert in self.experts]
+        return expert_outputs, None
 
     def set_threshold(self, uncertainty_values: torch.Tensor):
         self.uncertainty_threshold = torch.quantile(uncertainty_values, self.quantile)
 
 
 class LearnedMixtureHead(nn.Module):
-    """Mixture of Experts head with learned gating network."""
+    """Mixture of Experts head with learned gating network and N experts."""
     
-    def __init__(self, expert1, expert2, num_classes, feat_dim, gate_hidden_dim=128, quantile=0.5):
+    def __init__(self, experts: nn.ModuleList, num_classes: int, 
+                 feat_dim: int, gate_hidden_dim: int = 128, quantile: float = 0.5):
         super().__init__()
-        self.expert1 = expert1
-        self.expert2 = expert2
+        self.experts = experts
+        self.num_experts = len(experts)
         self.num_classes = num_classes
         self.quantile = quantile
         self.routing_mode = 'learned'
         
-        # Gating network
         self.gate = nn.Sequential(
             nn.Linear(feat_dim, gate_hidden_dim),
             nn.ReLU(),
             nn.Dropout(0.3),
-            nn.Linear(gate_hidden_dim, 2)  # 2 experts
+            nn.Linear(gate_hidden_dim, self.num_experts)
         )
     
     def forward(self, x):
-        """
-        Returns raw logits for both experts and gating probabilities.
-        Evidence activation is applied in EDLWrapper.
-        """
-        out1 = self.expert1(x)
-        out2 = self.expert2(x)
-        
-        # Compute gating probabilities
+        expert_outputs = [expert(x) for expert in self.experts]
         gate_logits = self.gate(x)
         gate_probs = torch.softmax(gate_logits, dim=1)
-        
-        return out1, out2, gate_probs
+        return expert_outputs, gate_probs

@@ -43,8 +43,8 @@ Feature suggestions are welcome! Please open an issue with:
 
 ```bash
 # Clone your fork
-git clone https://github.com/yourusername/edl-mixture.git
-cd edl-mixture
+git clone https://github.com/<your-username>/edl_mixture.git
+cd edl_mixture
 
 # Create virtual environment
 python -m venv venv

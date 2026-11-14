@@ -1,226 +1,142 @@
-# EDL-Mixture API Documentation
+# edl_mixture API Reference (v0.4.0)
 
-Complete API reference for the EDL-Mixture package.
+Reference for everything exported by `edl_mixture`. For a short tour see
+[README.md](README.md); for what changed between versions see [CHANGELOG.md](CHANGELOG.md).
 
-## Table of Contents
+## Contents
 
-1. [Converters](#converters)
-2. [Loss Functions](#loss-functions)
-3. [Trainers](#trainers)
-4. [Utilities](#utilities)
-5. [Visualization](#visualization)
+1. [Conventions](#conventions)
+2. [Converters](#converters)
+3. [Losses](#losses)
+4. [Trainers](#trainers)
+5. [Utilities](#utilities)
+6. [Visualization](#visualization)
+7. [Complete example](#complete-example)
+
+---
+
+## Conventions
+
+- **Evidence** `e >= 0` has shape `(B, C)`. The Dirichlet parameters are `alpha = e + 1`,
+  `S = alpha.sum(1)`, the class probabilities are `p = alpha / S` and the uncertainty is
+  `u = C / S`.
+- **Targets** may be `(B,)` or `(B, 1)` (as MedMNIST yields). Losses, trainers and
+  metrics flatten them with `flatten_targets`.
+- **Model outputs**
+  - EDL model: `evidence` tensor `(B, C)`.
+  - MixtureEDL model: `(expert_evidences, gate_probs)`, where `expert_evidences` is a
+    list of `N` tensors `(B, C)` and `gate_probs` is `(B, N)` for learned routing or
+    `None` for static routing.
+- **Expert indices are 0-based** everywhere (`expert0_*`, `expert1_*`, ...). Expert 0 is
+  the "primary" expert that confident samples are routed to.
 
 ---
 
 ## Converters
 
-### `EDLConverter`
+### `EDLConverter.convert(model, num_classes, evidence_func='relu', example_input=None)`
 
-Converts a standard PyTorch classifier to an Evidential Deep Learning (EDL) model.
+Returns an `EDLWrapper` around a deep copy of `model`. The last `nn.Linear` found in the
+model is replaced by an `nn.Linear(in_features, num_classes)` (weights are copied if it
+already had `num_classes` outputs). If the model contains no `nn.Linear`, a new linear
+head is appended; its input size is `model.out_dim` if present, otherwise inferred with
+one forward pass on `example_input`.
 
-#### Methods
+| Argument | Meaning |
+|---|---|
+| `evidence_func` | `'relu'`, `'exp'` (`exp(clamp(x, -10, 10))`) or `'softplus'` |
+| `example_input` | Batch used to infer the feature size. The default probe is a random `(2, 3, 28, 28)` batch, so pass a real-shaped batch for 1-channel or fixed-size backbones |
 
-##### `convert(model, num_classes, evidence_func='relu')`
+> The converter treats the **last `nn.Linear` anywhere in the model** as the classifier.
+> A feature extractor that has its own `nn.Linear` layers will have one of them replaced.
+> Remove them, or wrap the extractor, so that the head is the only `nn.Linear`.
 
-Convert a PyTorch model to EDL.
+### `MixtureEDLConverter.convert(model, num_classes, num_experts=2, quantile=0.5, evidence_func='relu', routing_mode='static', gate_hidden_dim=128, example_input=None, copy_weights=True)`
 
-**Parameters:**
-- `model` (nn.Module): PyTorch model with final layer outputting logits
-- `num_classes` (int): Number of output classes
-- `evidence_func` (str): Evidence activation function
-  - `'relu'`: ReLU activation (default)
-  - `'exp'`: Exponential activation
-  - `'softplus'`: Softplus activation
+Same head replacement as `EDLConverter`, but with `num_experts` (>= 2) independent heads.
 
-**Returns:**
-- `nn.Module`: Converted EDL model
+| Argument | Meaning |
+|---|---|
+| `num_experts` | Number of expert heads, `>= 2` (`ValueError` otherwise) |
+| `quantile` | Stored on the head only. It does **not** affect the forward pass; the routing quantile that matters is `MixtureEDLLoss(quantile=...)` |
+| `routing_mode` | `'static'`: uniform experts, no gate. `'learned'`: adds a gating MLP (`Linear -> ReLU -> Dropout(0.3) -> Linear`) on the same features the experts see |
+| `gate_hidden_dim` | Hidden size of the gate (learned routing only) |
+| `copy_weights` | If the original head already has `num_classes` outputs, copy it into every expert. Identical experts get identical gradients under static routing and **never diverge**, so a `UserWarning` is raised for `copy_weights=True` with static routing. Use `copy_weights=False` for independent initialisation |
 
-**Example:**
-```python
-from edl_mixture import EDLConverter
-import torch.nn as nn
-
-# Original model
-model = nn.Sequential(
-    nn.Linear(784, 128),
-    nn.ReLU(),
-    nn.Linear(128, 10)
-)
-
-# Convert to EDL
-edl_model = EDLConverter.convert(model, num_classes=10, evidence_func='relu')
-```
+Returns an `EDLWrapper` whose `forward(x)` gives `(list_of_N_evidence_tensors, gate_probs_or_None)`.
 
 ---
 
-### `MixtureEDLConverter`
-
-Converts a standard classifier to a Mixture of Experts EDL model.
-
-#### Methods
-
-##### `convert(model, num_classes, quantile=0.5, evidence_func='relu')`
-
-Convert a PyTorch model to MixtureEDL.
-
-**Parameters:**
-- `model` (nn.Module): PyTorch model with final layer outputting logits
-- `num_classes` (int): Number of output classes
-- `quantile` (float): Quantile threshold for expert routing (0-1)
-  - `0.3`: Only 30% highest uncertainty samples to Expert 2 (selective)
-  - `0.5`: Median split (balanced)
-  - `0.7`: 70% to Expert 2 (inclusive)
-- `evidence_func` (str): Evidence activation function ('relu', 'exp', 'softplus')
-
-**Returns:**
-- `nn.Module`: Converted MixtureEDL model
-
-**Example:**
-```python
-from edl_mixture import MixtureEDLConverter
-
-# Convert to MixtureEDL
-mixture_model = MixtureEDLConverter.convert(
-    model, 
-    num_classes=10,
-    quantile=0.5,
-    evidence_func='relu'
-)
-```
-
----
-
-## Loss Functions
+## Losses
 
 ### `EDLLoss`
 
-Loss function for Evidential Deep Learning with KL divergence annealing.
-
-#### Constructor
-
 ```python
-EDLLoss(num_classes, annealing_step=10, loss_type='log', kl_weight=1.0)
+EDLLoss(num_classes, annealing_step=10, loss_type='log', lambda_edl=1.0,
+        mask_true_class_kl=False, kl_weight=None)
 ```
 
-**Parameters:**
-- `num_classes` (int): Number of output classes
-- `annealing_step` (int): Number of epochs for KL weight warmup
-  - `0`: No annealing (full KL from start)
-  - `10`: Linear warmup over 10 epochs (recommended)
-  - `20`: Slower warmup
-- `loss_type` (str): Type of classification loss
-  - `'log'`: Negative log-likelihood (default, most stable)
-  - `'digamma'`: Digamma-based loss
-  - `'mse'`: Mean squared error
-- `kl_weight` (float): Maximum weight for KL divergence term (default: 1.0)
-
-#### Methods
-
-##### `forward(evidence, targets, epoch=None)`
-
-Compute EDL loss.
-
-**Parameters:**
-- `evidence` (torch.Tensor): Model output, shape (batch_size, num_classes)
-- `targets` (torch.Tensor): Ground truth labels, shape (batch_size,)
-- `epoch` (int, optional): Current epoch for annealing
-
-**Returns:**
-- `dict`: Dictionary containing:
-  - `'loss'`: Total loss (scalar)
-  - `'loss_cls'`: Classification loss component
-  - `'loss_kl'`: KL divergence component
-  - `'annealing_coef'`: Current annealing coefficient (0-1)
-
-**Example:**
-```python
-from edl_mixture import EDLLoss
-import torch
-
-loss_fn = EDLLoss(num_classes=10, annealing_step=10, loss_type='log')
-
-# During training
-evidence = model(data)
-loss_dict = loss_fn(evidence, targets, epoch=5)
-loss = loss_dict['loss']
-loss.backward()
-
-print(f"Total Loss: {loss_dict['loss']:.4f}")
-print(f"Classification: {loss_dict['loss_cls']:.4f}")
-print(f"KL Divergence: {loss_dict['loss_kl']:.4f}")
-print(f"Annealing: {loss_dict['annealing_coef']:.2f}")
+```
+loss = CE + lambda_edl * anneal * (w_kl * KL + 0.01 * wrong_class_evidence)
+CE   = -log(alpha_y / S)
+anneal = min(1, epoch / annealing_step)        (1 if annealing_step == 0)
+w_kl = kl_weight, or 0.01 if kl_weight is None
+KL   = KL(Dir(alpha) || Dir(1))
 ```
 
----
+| Argument | Meaning |
+|---|---|
+| `annealing_step` | Epochs over which the regulariser ramps from 0 to 1 |
+| `loss_type` | **Unused**, kept for API compatibility. The classification term is always `-log(alpha_y / S)` |
+| `lambda_edl` | Weight of the whole regularisation block |
+| `mask_true_class_kl` | `True`: use `alpha-tilde` (true-class alpha set to 1), as in Sensoy et al. 2018. Default `False` uses the full `alpha`, which is what all earlier results used |
+| `kl_weight` | KL coefficient. `None` = historical 0.01; `1/num_classes` gives class-count-invariant regularisation |
+
+`forward(evidence, targets, epoch=None)` returns a dict with `loss`, `loss_cls`,
+`loss_kl`, `loss_wrong_evidence` and `annealing_coef`. If `epoch` is `None`,
+`loss_fn.current_epoch` is used (the trainers set it for you).
 
 ### `MixtureEDLLoss`
 
-Loss function for Mixture of Experts EDL with dual expert training.
-
-#### Constructor
-
 ```python
-MixtureEDLLoss(
-    num_classes, 
-    annealing_step=10, 
-    loss_type='log',
-    kl_weight=1.0,
-    quantile=0.5,
-    diversity_weight=0.1
-)
+MixtureEDLLoss(num_classes, num_experts=2, annealing_step=10, loss_type='log',
+               lambda_edl=1.0, quantile=0.5, routing_weight=0.5, gate_start_epoch=3,
+               auxiliary_weight=0.2, collapse_prevention_weight=0.2,
+               diversity_weight=0.0, diversity_mode='uniform',
+               mask_true_class_kl=False, kl_weight=None)
 ```
 
-**Parameters:**
-- `num_classes` (int): Number of output classes
-- `annealing_step` (int): Number of epochs for KL weight warmup
-- `loss_type` (str): Type of loss ('log', 'digamma', 'mse')
-- `kl_weight` (float): Maximum weight for KL divergence
-- `quantile` (float): Quantile threshold for expert routing (0-1)
-- `diversity_weight` (float): Weight for expert diversity loss
-  - Higher values encourage more diverse expert predictions
-  - Typical range: 0.05 - 0.2
-
-#### Methods
-
-##### `forward(evidence1, evidence2, targets, epoch=None)`
-
-Compute MixtureEDL loss.
-
-**Parameters:**
-- `evidence1` (torch.Tensor): Evidence from Expert 1
-- `evidence2` (torch.Tensor): Evidence from Expert 2
-- `targets` (torch.Tensor): Ground truth labels
-- `epoch` (int, optional): Current epoch
-
-**Returns:**
-- `dict`: Dictionary containing:
-  - `'loss'`: Total loss
-  - `'loss_expert1'`: Expert 1 loss
-  - `'loss_expert2'`: Expert 2 loss
-  - `'loss_diversity'`: Diversity loss
-  - `'loss_kl'`: KL divergence
-  - `'annealing_coef'`: Annealing coefficient
-  - `'uncertainty_threshold'`: Current routing threshold
-  - `'routing_ratio'`: Fraction routed to Expert 2
-
-**Example:**
-```python
-from edl_mixture import MixtureEDLLoss
-
-loss_fn = MixtureEDLLoss(
-    num_classes=10,
-    annealing_step=10,
-    quantile=0.5,
-    diversity_weight=0.1
-)
-
-# During training
-evidence1 = model.expert1(data)
-evidence2 = model.expert2(data)
-loss_dict = loss_fn(evidence1, evidence2, targets, epoch=5)
-
-print(f"Routing to Expert 2: {loss_dict['routing_ratio']:.2%}")
 ```
+loss = prediction + auxiliary_weight * sum_i EDL_i
+              + diversity_weight * diversity
+              + routing_weight * routing
+              + collapse_prevention_weight * collapse
+```
+
+- **prediction**: the `EDLLoss` formula applied to the mixture. With a gate the mixture is
+  `sum_i gate_i * alpha_i`; without one it is the uniform mean.
+- **auxiliary**: the plain `EDLLoss` of each expert, summed over experts.
+- **diversity**: mean pairwise cosine similarity between the experts' probabilities
+  (lower = more diverse). Off unless `diversity_weight > 0`. Its coefficient is 0 before
+  `gate_start_epoch`, ramps linearly to 1 at epoch 10, then stays 1.
+  - `diversity_mode='uniform'`: every sample weighted equally (v0.2 behaviour, used for all
+    main results).
+  - `diversity_mode='uncertainty'`: samples weighted by mixture uncertainty (v0.3 behaviour).
+- **routing** (learned routing only, from `gate_start_epoch`): KL between the gate and a
+  target. The `quantile` of the mixture uncertainty in the batch splits samples; those
+  **below** it (the confident ones) target expert 0, those **at or above** it
+  (the top `1 - quantile` most uncertain) target a uniform split over experts `1..N-1`.
+- **collapse** (learned routing only, from `gate_start_epoch`): penalises any expert whose
+  mean gate usage falls below `max(0.3 / N, 0.05)`.
+
+The gate weights the prediction loss **from epoch 0**. `gate_start_epoch` only delays the
+routing, collapse and diversity terms.
+
+`forward(expert_evidences, targets, epoch=None, gate_probs=None)` returns a dict with
+`loss`, `loss_cls`, `loss_kl`, `loss_auxiliary`, `loss_diversity`, `loss_routing`,
+`loss_collapse`, `annealing_coef`, `routing_ratio` (gate mass sent away from expert 0;
+`(N-1)/N` when there is no gate or before `gate_start_epoch`) and `loss_expert{i}` for
+each expert. `diversity_mode` other than `'uniform'`/`'uncertainty'` raises `ValueError`.
 
 ---
 
@@ -228,607 +144,206 @@ print(f"Routing to Expert 2: {loss_dict['routing_ratio']:.2%}")
 
 ### `EDLTrainer`
 
-Trainer for EDL and MixtureEDL models with automatic metric tracking.
-
-#### Constructor
-
 ```python
 EDLTrainer(model, loss_fn, optimizer=None, device=None, num_classes=None)
 ```
 
-**Parameters:**
-- `model` (nn.Module): EDL or MixtureEDL model
-- `loss_fn` (nn.Module): Loss function (EDLLoss or MixtureEDLLoss)
-- `optimizer` (torch.optim.Optimizer, optional): Optimizer (default: Adam with lr=0.001)
-- `device` (torch.device, optional): Device to train on (default: auto-detect)
-- `num_classes` (int, optional): Number of classes (auto-detected from loss_fn)
+`optimizer=None` gives `Adam(lr=1e-3)`; `device=None` picks CUDA when available;
+`num_classes` defaults to `loss_fn.num_classes`. Loaders must yield `(data, target)`
+for `fit()`.
 
-#### Attributes
+**`history`** (lists, one entry per epoch): `train_loss`, `val_loss`, `train_acc`,
+`val_acc`, `train_uncertainty`, `val_uncertainty`, plus `best_epoch` (0-based) after a
+`save_best` run.
 
-- `history` (dict): Training history containing:
-  - `'train_loss'`: List of training losses per epoch
-  - `'val_loss'`: List of validation losses per epoch
-  - `'train_acc'`: List of training accuracies per epoch
-  - `'val_acc'`: List of validation accuracies per epoch
-  - `'train_uncertainty'`: List of mean training uncertainties
-  - `'val_uncertainty'`: List of mean validation uncertainties
+#### `fit(train_loader, val_loader=None, epochs=10, verbose=True, callbacks=None, save_best=None)`
 
-#### Methods
+- `save_best`: `None` keeps the final-epoch weights; `'val_acc'` or `'val_loss'` restores
+  the best validation epoch at the end (requires `val_loader`).
+- `callbacks`: callables `cb(epoch, train_metrics, val_metrics)` run after each epoch.
+- Returns `history`.
 
-##### `fit(train_loader, val_loader=None, epochs=10, verbose=True, callbacks=None)`
+#### `evaluate(loader, verbose=True, compute_extra_metrics=True, return_predictions=False)`
 
-Train the model.
+One pass over a labelled loader. Returns a dict with:
 
-**Parameters:**
-- `train_loader` (DataLoader): Training data loader
-- `val_loader` (DataLoader, optional): Validation data loader
-- `epochs` (int): Number of epochs to train
-- `verbose` (bool): Show progress bars and summaries
-- `callbacks` (list, optional): List of callback functions
+- `accuracy`, `balanced_accuracy`, `mcc`, `kappa`, `ece`
+- `mean_uncertainty`, `mean_uncertainty_correct`, `mean_uncertainty_incorrect`,
+  `uncertainty_separation` (difference of means), `median_uncertainty_separation`
+- `nll`, `brier`, `misclass_auroc` (if `compute_extra_metrics`)
+- binary (`num_classes == 2`): `recall`, `precision`, `f1`, `specificity`, `auc`
+- multiclass: `recall_`, `precision_`, `f1_` with suffix `micro` / `macro` / `weighted`,
+  `auc_ovr`, `auc_ovo`, and per-class `recall_class_{i}`, `precision_class_{i}`,
+  `f1_class_{i}`
+- `predictions` (if `return_predictions`): dict of per-sample numpy arrays `uncertainty`,
+  `correct`, `predictions`, `targets`, `probs`, `maxprob`
 
-**Example:**
-```python
-from edl_mixture import EDLTrainer
+AUC entries are `nan` if a class is missing from the targets.
 
-trainer = EDLTrainer(
-    model=edl_model,
-    loss_fn=loss_fn,
-    optimizer=torch.optim.Adam(edl_model.parameters(), lr=0.001)
-)
+#### `predict(loader, return_evidence=False, verbose=False)`
 
-# Train
-trainer.fit(
-    train_loader=train_loader,
-    val_loader=val_loader,
-    epochs=20,
-    verbose=True
-)
-
-# Access history
-print(f"Final train accuracy: {trainer.history['train_acc'][-1]:.4f}")
-print(f"Final val accuracy: {trainer.history['val_acc'][-1]:.4f}")
-```
-
-##### `evaluate(loader, verbose=True)`
-
-Evaluate model on a dataset.
-
-**Parameters:**
-- `loader` (DataLoader): Data loader
-- `verbose` (bool): Show progress bar
-
-**Returns:**
-- `dict`: Metrics including accuracy, uncertainty, ECE, and uncertainty separation
-
-**Example:**
-```python
-# Evaluate on test set
-test_metrics = trainer.evaluate(test_loader)
-
-print(f"Test Accuracy: {test_metrics['accuracy']:.4f}")
-print(f"Mean Uncertainty: {test_metrics['mean_uncertainty']:.4f}")
-print(f"ECE: {test_metrics['ece']:.4f}")
-print(f"Uncertainty Separation: {test_metrics['uncertainty_separation']:.4f}")
-```
-
-##### `predict(loader)`
-
-Get predictions and uncertainties for a dataset.
-
-**Parameters:**
-- `loader` (DataLoader): Data loader
-
-**Returns:**
-- `dict`: Dictionary containing:
-  - `'evidence'`: Evidence values
-  - `'predictions'`: Predicted class labels
-  - `'probabilities'`: Class probabilities
-  - `'uncertainty'`: Uncertainty values
-  - `'targets'`: Ground truth labels
-
-**Example:**
-```python
-# Get predictions
-results = trainer.predict(test_loader)
-
-predictions = results['predictions']
-uncertainties = results['uncertainty']
-probabilities = results['probabilities']
-
-# Filter by confidence
-confident_mask = uncertainties < 0.1
-confident_preds = predictions[confident_mask]
-```
-
----
+Works on unlabelled loaders (batches may be a tensor, `(data,)` or `(data, target)`).
+Returns numpy arrays `predictions` `(N,)`, `probs` `(N, C)`, `maxprob` `(N,)`,
+`uncertainty` `(N,)`, plus `targets` if the loader has labels and `evidence` if
+`return_evidence`.
 
 ### `MixtureEDLTrainer`
 
-Extended trainer for MixtureEDL with expert routing statistics.
-
-Inherits from `EDLTrainer` with additional routing metrics.
-
-#### Additional History
-
-- `'routing_ratio'`: Fraction of samples routed to Expert 2
-- `'expert1_acc'`: Expert 1 accuracy
-- `'expert2_acc'`: Expert 2 accuracy
-
-**Example:**
 ```python
-from edl_mixture import MixtureEDLTrainer
-
-trainer = MixtureEDLTrainer(mixture_model, loss_fn)
-trainer.fit(train_loader, val_loader, epochs=20)
-
-# Check routing statistics
-print(f"Routing to Expert 2: {trainer.history['routing_ratio'][-1]:.2%}")
-print(f"Expert 1 Accuracy: {trainer.history['expert1_acc'][-1]:.4f}")
-print(f"Expert 2 Accuracy: {trainer.history['expert2_acc'][-1]:.4f}")
+MixtureEDLTrainer(model, loss_fn, optimizer=None, device=None, num_classes=None,
+                  inference='mean')
 ```
+
+`inference` decides how expert evidence is combined for **every** metric and
+prediction (per-epoch validation, `evaluate`, `predict`):
+
+| `inference` | Combined evidence |
+|---|---|
+| `'mean'` (default) | uniform average of the experts |
+| `'gated'` | gate-weighted average (the mixture the loss trains); equals `'mean'` for static routing |
+| `'hard'` | one expert per sample: the gate argmax, or for static routing expert 0 unless its uncertainty is above its `quantile` (then the mean of experts `1..N-1`) |
+
+The `quantile` and `num_experts` are read from `loss_fn`. For static `'hard'` routing the
+uncertainty threshold is computed over the whole evaluation set, not per batch. Pick one
+rule and use it for all reported metrics.
+
+Extra **`history`** keys: `expert{i}_acc` (each expert's overall validation accuracy),
+`expert2_routing_ratio` (also available as `routing_ratio`; fraction of validation
+samples routed away from expert 0) and `train_gate_mass_away` (mean soft gate mass sent
+away from expert 0 during training). Entries are `nan` if there is no `val_loader`.
+
+`evaluate(loader, verbose=True, compute_extra_metrics=True, return_predictions=False, compute_per_class_routing=False)`
+returns everything `EDLTrainer.evaluate` does, computed from the combined evidence, plus:
+
+- `inference`: the rule used
+- `expert2_routing_ratio`: fraction routed away from expert 0 (gate argmax, or the
+  quantile rule for static routing)
+- `expert{i}_overall_accuracy` and, if `compute_extra_metrics`, `expert{i}_misclass_auroc`
+- `per_class_expert2_ratio`: list with one entry per class (if `compute_per_class_routing`)
+- with `return_predictions`: `predictions` additionally holds `expert_routed` (index) and
+  `expert2_routed` (bool)
+
+`predict()` additionally returns `expert_routed` and `expert2_routed`.
 
 ---
 
 ## Utilities
 
-Collection of utility functions for uncertainty computation and evaluation.
-
-### Uncertainty Computation
-
-#### `compute_uncertainty(evidence, num_classes)`
-
-Compute total uncertainty from evidence.
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor, shape (batch_size, num_classes)
-- `num_classes` (int): Number of classes
-
-**Returns:**
-- `torch.Tensor`: Uncertainty values, shape (batch_size, 1)
-  - Range: (0, 1], where 1 is maximum uncertainty
-
-**Formula:** Uncertainty = K / S, where K is num_classes and S is sum of alpha
-
-**Example:**
-```python
-from edl_mixture.utils import compute_uncertainty
-
-evidence = model(data)
-uncertainty = compute_uncertainty(evidence, num_classes=10)
-
-# Higher uncertainty = less confident
-high_uncertainty_mask = uncertainty > 0.5
-```
-
----
-
-#### `compute_probability(evidence)`
-
-Compute class probabilities from evidence.
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor
-
-**Returns:**
-- `torch.Tensor`: Class probabilities, shape (batch_size, num_classes)
-  - Each row sums to 1
-
-**Formula:** p(y=k) = alpha_k / S
-
-**Example:**
-```python
-from edl_mixture.utils import compute_probability
-
-evidence = model(data)
-probs = compute_probability(evidence)
-
-# Get predicted class
-predictions = probs.argmax(dim=1)
-
-# Get confidence for predicted class
-confidence = probs.max(dim=1)[0]
-```
-
----
-
-#### `compute_confidence(evidence)`
-
-Compute confidence as maximum probability.
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor
-
-**Returns:**
-- `torch.Tensor`: Confidence values, shape (batch_size,)
-
-**Example:**
-```python
-from edl_mixture.utils import compute_confidence
-
-confidence = compute_confidence(evidence)
-```
-
----
-
-#### `compute_entropy(evidence)`
-
-Compute predictive entropy.
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor
-
-**Returns:**
-- `torch.Tensor`: Entropy values, shape (batch_size,)
-  - Higher entropy = more uncertain
-
-**Example:**
-```python
-from edl_mixture.utils import compute_entropy
-
-entropy = compute_entropy(evidence)
-```
-
----
-
-#### `compute_mutual_information(evidence)`
-
-Compute mutual information (epistemic uncertainty).
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor
-
-**Returns:**
-- `torch.Tensor`: Mutual information values, shape (batch_size,)
-  - Represents uncertainty due to lack of data
-
-**Example:**
-```python
-from edl_mixture.utils import compute_mutual_information
-
-epistemic_uncertainty = compute_mutual_information(evidence)
-```
-
----
-
-### Evaluation Metrics
-
-#### `evaluate_uncertainty_quality(evidence, targets, num_classes)`
-
-Evaluate quality of uncertainty estimates.
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor
-- `targets` (torch.Tensor): Ground truth labels
-- `num_classes` (int): Number of classes
-
-**Returns:**
-- `dict`: Metrics including:
-  - `'mean_uncertainty_correct'`: Mean uncertainty for correct predictions
-  - `'mean_uncertainty_incorrect'`: Mean uncertainty for incorrect predictions
-  - `'std_uncertainty_correct'`: Std of uncertainty for correct predictions
-  - `'std_uncertainty_incorrect'`: Std of uncertainty for incorrect predictions
-  - `'accuracy'`: Classification accuracy
-  - `'uncertainty_separation'`: Difference in mean uncertainties (higher is better)
-
-**Example:**
-```python
-from edl_mixture.utils import evaluate_uncertainty_quality
-
-metrics = evaluate_uncertainty_quality(evidence, targets, num_classes=10)
-
-print(f"Uncertainty Separation: {metrics['uncertainty_separation']:.4f}")
-print(f"Correct predictions uncertainty: {metrics['mean_uncertainty_correct']:.4f}")
-print(f"Incorrect predictions uncertainty: {metrics['mean_uncertainty_incorrect']:.4f}")
-```
-
----
-
-#### `expected_calibration_error(evidence, targets, num_bins=15)`
-
-Compute Expected Calibration Error (ECE).
-
-**Parameters:**
-- `evidence` (torch.Tensor): Evidence tensor
-- `targets` (torch.Tensor): Ground truth labels
-- `num_bins` (int): Number of bins for calibration
-
-**Returns:**
-- `float`: ECE value
-  - Lower is better (< 0.1 is good)
-  - 0 indicates perfect calibration
-
-**Example:**
-```python
-from edl_mixture.utils import expected_calibration_error
-
-ece = expected_calibration_error(evidence, targets, num_bins=15)
-print(f"ECE: {ece:.4f}")
-```
-
----
-
-#### `compute_routing_statistics(evidence1, evidence2, targets, num_classes, quantile=0.5)`
-
-Compute statistics about expert routing in MixtureEDL.
-
-**Parameters:**
-- `evidence1` (torch.Tensor): Evidence from Expert 1
-- `evidence2` (torch.Tensor): Evidence from Expert 2
-- `targets` (torch.Tensor): Ground truth labels
-- `num_classes` (int): Number of classes
-- `quantile` (float): Routing quantile
-
-**Returns:**
-- `dict`: Routing statistics including:
-  - `'routing_threshold'`: Uncertainty threshold used
-  - `'routed_to_expert2_ratio'`: Fraction routed to Expert 2
-  - `'expert1_accuracy'`: Accuracy of Expert 1 on its samples
-  - `'expert2_accuracy'`: Accuracy of Expert 2 on its samples
-  - `'expert1_mean_uncertainty'`: Mean uncertainty for Expert 1 samples
-  - `'expert2_mean_uncertainty'`: Mean uncertainty for Expert 2 samples
-
-**Example:**
-```python
-from edl_mixture.utils import compute_routing_statistics
-
-stats = compute_routing_statistics(evidence1, evidence2, targets, num_classes=10, quantile=0.5)
-
-print(f"Routing Threshold: {stats['routing_threshold']:.4f}")
-print(f"Routed to Expert 2: {stats['routed_to_expert2_ratio']:.2%}")
-print(f"Expert 1 Accuracy: {stats['expert1_accuracy']:.4f}")
-print(f"Expert 2 Accuracy: {stats['expert2_accuracy']:.4f}")
-```
+All in `edl_mixture.utils`. The ones marked * are also exported from `edl_mixture`.
+
+### Uncertainty and probabilities
+
+| Function | Returns |
+|---|---|
+| `compute_uncertainty(evidence, num_classes)` * | `C / S`, shape `(B, 1)` |
+| `compute_probability(evidence)` * | `alpha / S`, shape `(B, C)` |
+| `compute_confidence(evidence)` | max probability, `(B,)` |
+| `compute_entropy(evidence)` | entropy of the mean probabilities, `(B,)` |
+| `compute_mutual_information(evidence)` | entropy minus expected entropy, `(B,)` |
+| `compute_dirichlet_params(evidence)` | `(alpha, S)` |
+| `relu_evidence`, `exp_evidence`, `softplus_evidence` | evidence activations (`relu_evidence` *) |
+
+### Metrics (all take evidence and targets)
+
+| Function | Returns |
+|---|---|
+| `expected_calibration_error(evidence, targets, num_bins=15)` * | float |
+| `negative_log_likelihood(evidence, targets, reduction='mean')` * | float, or a `(N,)` tensor for `'none'` (`'sum'` also accepted) |
+| `brier_score(evidence, targets, reduction='mean')` * | same options as above |
+| `misclassification_auroc(uncertainty, correct)` * | AUROC of uncertainty as a detector of wrong predictions; `nan` if all predictions are right or all wrong |
+| `evaluate_uncertainty_quality(evidence, targets, num_classes)` * | dict: `accuracy`, `mean_/std_uncertainty_correct`, `mean_/std_uncertainty_incorrect`, `uncertainty_separation` |
+| `flatten_targets(targets)` * | `(B,)` LongTensor |
+
+### Multi-expert helpers
+
+- `combine_expert_evidence(expert_evidences, gate_probs=None, mode='mean', quantile=0.7)` *
+  returns one `(B, C)` evidence tensor. `mode` is `'mean'`, `'gated'` or `'hard'` as in
+  `MixtureEDLTrainer(inference=...)`.
+- `hard_route_indices(expert_evidences, gate_probs=None, quantile=0.7)` * returns a `(B,)`
+  LongTensor: the gate argmax, or for static routing `1` where expert 0's uncertainty is
+  above its `quantile` over the samples passed in (so pass the whole evaluation set).
+- `compute_routing_statistics(expert_evidences, targets, num_classes, quantile=0.5)` *
+  routes by a quantile on **expert 0's uncertainty**, not by the learned gate, so
+  `routed_to_other_ratio` is about `1 - quantile` by construction. Returns
+  `routing_threshold`, `num_experts`, `routed_to_other_ratio` (alias
+  `routed_to_expert2_ratio`) and, for each expert `i`: `expert{i}_accuracy` and
+  `expert{i}_mean_uncertainty` (on the samples routed to that expert; expert 0 gets the
+  rest) and `expert{i}_overall_accuracy`. For what the gate actually does use the
+  trainer's `expert2_routing_ratio`.
 
 ---
 
 ## Visualization
 
-### `UncertaintyVisualizer`
+### `UncertaintyVisualizer(style='seaborn-v0_8-darkgrid', figsize=(10, 6))`
 
-Comprehensive visualization tools for EDL and MixtureEDL.
+Falls back to matplotlib's `default` style if `style` is unavailable (the `seaborn-v0_8-*`
+styles need matplotlib >= 3.6). seaborn is optional; it is only used for the colour
+palette. All plots call `plt.show()`, so set a non-interactive backend (e.g.
+`MPLBACKEND=Agg`) when running headless.
 
-#### Constructor
+Every method takes a model and a labelled loader, runs the model on the loader and, for
+MixtureEDL models, plots the **uniform mean** of the experts (regardless of
+`MixtureEDLTrainer(inference=...)`).
 
-```python
-UncertaintyVisualizer(style='seaborn-v0_8-darkgrid', figsize=(10, 6))
-```
-
-**Parameters:**
-- `style` (str): Matplotlib style
-- `figsize` (tuple): Default figure size
-
-#### Methods
-
-##### `plot_uncertainty_distribution(model, loader, num_classes, device=None, save_path=None, title=None)`
-
-Plot uncertainty distributions for correct vs incorrect predictions.
-
-**Parameters:**
-- `model` (nn.Module): Trained model
-- `loader` (DataLoader): Data loader
-- `num_classes` (int): Number of classes
-- `device` (torch.device, optional): Device to use
-- `save_path` (str, optional): Path to save figure
-- `title` (str, optional): Custom title
-
-**Example:**
-```python
-from edl_mixture.visualization import UncertaintyVisualizer
-
-visualizer = UncertaintyVisualizer()
-
-visualizer.plot_uncertainty_distribution(
-    model=edl_model,
-    loader=test_loader,
-    num_classes=10,
-    save_path='uncertainty_dist.png',
-    title='EDL Uncertainty Distribution'
-)
-```
+| Method | Plots |
+|---|---|
+| `plot_uncertainty_distribution(model, loader, num_classes, device=None, save_path=None, title=None)` | Histograms of uncertainty for correct vs incorrect predictions |
+| `plot_uncertainty_vs_probability(model, loader, num_classes, device=None, save_path=None, title=None, plot_class=None)` | Uncertainty against the probability of `plot_class` (default: max probability), coloured by correctness |
+| `plot_comparison(edl_model, mixture_model, loader, num_classes, device=None, save_path=None)` | Six-panel EDL vs MixtureEDL comparison |
+| `plot_calibration_curve(model, loader, num_classes, device=None, save_path=None, n_bins=10)` | Reliability diagram |
+| `plot_training_history(history, save_path=None)` | Loss, accuracy and uncertainty curves, plus `routing_ratio` if present |
 
 ---
 
-##### `plot_uncertainty_vs_probability(model, loader, num_classes, device=None, save_path=None, title=None, plot_class=None)`
-
-Plot uncertainty vs probability scatter plot.
-
-**Parameters:**
-- `model` (nn.Module): Trained model
-- `loader` (DataLoader): Data loader
-- `num_classes` (int): Number of classes
-- `device` (torch.device, optional): Device
-- `save_path` (str, optional): Save path
-- `title` (str, optional): Custom title
-- `plot_class` (int, optional): Specific class to plot (default: max probability)
-
-**Example:**
-```python
-visualizer.plot_uncertainty_vs_probability(
-    model=edl_model,
-    loader=test_loader,
-    num_classes=10,
-    save_path='uncertainty_prob.png',
-    plot_class=None  # Use max probability
-)
-```
-
----
-
-##### `plot_comparison(edl_model, mixture_model, loader, num_classes, device=None, save_path=None)`
-
-Create comprehensive comparison between EDL and MixtureEDL.
-
-Generates a 6-panel visualization:
-1. Overall uncertainty distributions
-2. EDL correct vs incorrect
-3. MixtureEDL correct vs incorrect
-4. EDL uncertainty vs probability
-5. MixtureEDL uncertainty vs probability
-6. Statistics comparison
-
-**Parameters:**
-- `edl_model` (nn.Module): Standard EDL model
-- `mixture_model` (nn.Module): MixtureEDL model
-- `loader` (DataLoader): Data loader
-- `num_classes` (int): Number of classes
-- `device` (torch.device, optional): Device
-- `save_path` (str, optional): Save path
-
-**Example:**
-```python
-visualizer.plot_comparison(
-    edl_model=edl_model,
-    mixture_model=mixture_model,
-    loader=test_loader,
-    num_classes=10,
-    save_path='comparison.png'
-)
-```
-
----
-
-##### `plot_calibration_curve(model, loader, num_classes, device=None, save_path=None, n_bins=10)`
-
-Plot calibration curve (reliability diagram).
-
-**Parameters:**
-- `model` (nn.Module): Trained model
-- `loader` (DataLoader): Data loader
-- `num_classes` (int): Number of classes
-- `device` (torch.device, optional): Device
-- `save_path` (str, optional): Save path
-- `n_bins` (int): Number of calibration bins
-
-**Example:**
-```python
-visualizer.plot_calibration_curve(
-    model=edl_model,
-    loader=test_loader,
-    num_classes=10,
-    save_path='calibration.png',
-    n_bins=15
-)
-```
-
----
-
-##### `plot_training_history(history, save_path=None)`
-
-Plot training history.
-
-**Parameters:**
-- `history` (dict): Training history from trainer
-- `save_path` (str, optional): Save path
-
-**Example:**
-```python
-# After training
-trainer.fit(train_loader, val_loader, epochs=20)
-
-# Plot history
-visualizer.plot_training_history(
-    history=trainer.history,
-    save_path='training_history.png'
-)
-```
-
----
-
-## Complete Example
-
-Here's a complete example using the entire API:
+## Complete example
 
 ```python
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
-from torchvision import datasets, transforms
-
 from edl_mixture import (
-    EDLConverter,
-    MixtureEDLConverter,
-    EDLLoss,
-    MixtureEDLLoss,
-    EDLTrainer,
-    UncertaintyVisualizer
-)
-from edl_mixture.utils import (
-    compute_uncertainty,
-    compute_probability,
-    evaluate_uncertainty_quality,
-    expected_calibration_error
+    EDLConverter, EDLLoss, EDLTrainer,
+    MixtureEDLConverter, MixtureEDLLoss, MixtureEDLTrainer,
+    UncertaintyVisualizer,
 )
 
-# 1. Create model
-model = nn.Sequential(
-    nn.Linear(784, 128),
-    nn.ReLU(),
-    nn.Linear(128, 10)
+def make_model():
+    return nn.Sequential(nn.Linear(784, 128), nn.ReLU(), nn.Linear(128, 10))
+
+# --- EDL baseline ----------------------------------------------------------
+edl_model = EDLConverter.convert(make_model(), num_classes=10, evidence_func='softplus')
+edl = EDLTrainer(edl_model, EDLLoss(num_classes=10, annealing_step=10))
+edl.fit(train_loader, val_loader, epochs=20, save_best='val_loss')
+print(edl.evaluate(test_loader)['ece'])
+
+# --- MixtureEDL with 3 experts and a learned gate ---------------------------
+mix_model = MixtureEDLConverter.convert(
+    make_model(), num_classes=10, num_experts=3,
+    routing_mode='learned', copy_weights=False,
 )
+mix_loss = MixtureEDLLoss(num_classes=10, num_experts=3, quantile=0.7,
+                          diversity_weight=1.0, gate_start_epoch=3)
+mix = MixtureEDLTrainer(mix_model, mix_loss, inference='gated')
+mix.fit(train_loader, val_loader, epochs=20, save_best='val_loss')
 
-# 2. Convert to EDL
-edl_model = EDLConverter.convert(model, num_classes=10, evidence_func='relu')
+metrics = mix.evaluate(test_loader, compute_per_class_routing=True)
+print(metrics['accuracy'], metrics['misclass_auroc'], metrics['expert2_routing_ratio'])
 
-# 3. Create loss with warmup
-loss_fn = EDLLoss(num_classes=10, annealing_step=10, loss_type='log')
-
-# 4. Train
-trainer = EDLTrainer(edl_model, loss_fn)
-trainer.fit(train_loader, val_loader, epochs=20, verbose=True)
-
-# 5. Evaluate
-test_metrics = trainer.evaluate(test_loader)
-print(f"Test Accuracy: {test_metrics['accuracy']:.4f}")
-print(f"ECE: {test_metrics['ece']:.4f}")
-print(f"Uncertainty Separation: {test_metrics['uncertainty_separation']:.4f}")
-
-# 6. Get predictions with uncertainty
-results = trainer.predict(test_loader)
-uncertainties = results['uncertainty']
-predictions = results['predictions']
-
-# 7. Visualize
-visualizer = UncertaintyVisualizer()
-visualizer.plot_uncertainty_distribution(edl_model, test_loader, num_classes=10)
-visualizer.plot_calibration_curve(edl_model, test_loader, num_classes=10)
-
-# 8. Compare with MixtureEDL
-mixture_model = MixtureEDLConverter.convert(model, num_classes=10, quantile=0.5)
-mixture_loss = MixtureEDLLoss(num_classes=10, annealing_step=10, quantile=0.5)
-mixture_trainer = EDLTrainer(mixture_model, mixture_loss)
-mixture_trainer.fit(train_loader, val_loader, epochs=20)
-
-visualizer.plot_comparison(edl_model, mixture_model, test_loader, num_classes=10)
+# --- Plots -------------------------------------------------------------------
+viz = UncertaintyVisualizer()
+viz.plot_comparison(edl_model, mix_model, test_loader, num_classes=10, save_path='comparison.png')
+viz.plot_training_history(mix.history, save_path='history.png')
 ```
-
----
-
-## Tips for Best Results
-
-1. **Always use annealing**: Set `annealing_step=10` or higher
-2. **Monitor metrics**: Track uncertainty_separation (higher is better) and ECE (lower is better)
-3. **Try both approaches**: Compare EDL and MixtureEDL on your data
-4. **Tune quantile**: Experiment with 0.3, 0.5, 0.7 for MixtureEDL
-5. **Use visualization**: Plots help understand model behavior
-6. **Check calibration**: Well-calibrated models have ECE < 0.1
 
 ---
 
 ## Citation
 
-If you use this package in your research, please cite:
-
 ```bibtex
-@software{edl_mixture2025,
-  author = {Bracken Sant},
-  title = {EDL-Mixture: Evidential Deep Learning with Mixture of Experts},
-  year = {2025},
-}
-
 @inproceedings{sensoy2018evidential,
-  title={Evidential deep learning to quantify classification uncertainty},
-  author={Sensoy, Murat and Kaplan, Lance and Kandemir, Melih},
-  booktitle={NeurIPS},
-  year={2018}
+  title     = {Evidential deep learning to quantify classification uncertainty},
+  author    = {Sensoy, Murat and Kaplan, Lance and Kandemir, Melih},
+  booktitle = {NeurIPS},
+  year      = {2018}
 }
 ```

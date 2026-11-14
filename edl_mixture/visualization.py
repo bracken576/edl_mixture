@@ -7,11 +7,14 @@ Provides comprehensive plotting for uncertainty analysis and comparison.
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
-import seaborn as sns
+try:  # only used for the colour palette; the package works without it
+    import seaborn as sns
+except ImportError:  # pragma: no cover
+    sns = None
 from typing import Optional, Tuple, List
 from pathlib import Path
 
-from .utils import compute_uncertainty, compute_probability
+from .utils import compute_uncertainty, compute_probability, flatten_targets
 
 
 class UncertaintyVisualizer:
@@ -27,8 +30,25 @@ class UncertaintyVisualizer:
         """
         self.style = style
         self.figsize = figsize
-        plt.style.use(style)
-        sns.set_palette("husl")
+        try:
+            plt.style.use(style)
+        except OSError:  # e.g. 'seaborn-v0_8-*' styles need matplotlib >= 3.6
+            plt.style.use('default')
+        if sns is not None:
+            sns.set_palette("husl")
+    
+    @staticmethod
+    def _extract_combined_evidence(outputs):
+        """Extract combined evidence from model outputs (handles EDL and N-expert MixtureEDL)."""
+        if isinstance(outputs, tuple) and len(outputs) == 2:
+            first, second = outputs
+            if isinstance(first, (list, tuple)) and len(first) > 0 and isinstance(first[0], torch.Tensor):
+                return sum(first) / len(first)
+            elif isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor):
+                return (first + second) / 2
+        if isinstance(outputs, torch.Tensor):
+            return outputs
+        return outputs
     
     def plot_uncertainty_distribution(
         self,
@@ -59,23 +79,16 @@ class UncertaintyVisualizer:
         
         with torch.no_grad():
             for data, target in loader:
-                data, target = data.to(device), target.to(device)
+                data, target = data.to(device), flatten_targets(target).to(device)
                 outputs = model(data)
                 
-                # Handle different output formats
-                if isinstance(outputs, tuple):
-                    # MixtureEDL: (evidence1, evidence2) or (evidence1, evidence2, gate_probs)
-                    evidence1, evidence2 = outputs[0], outputs[1]
-                    # Use average of both experts for visualization
-                    evidence = (evidence1 + evidence2) / 2
-                else:
-                    # Standard EDL: single evidence tensor
-                    evidence = outputs
+                # Handle different output formats (EDL / N-expert MixtureEDL)
+                evidence = self._extract_combined_evidence(outputs)
                 
                 # Get predictions and uncertainty
                 probs = compute_probability(evidence)
                 predictions = probs.argmax(dim=1)
-                uncertainty = compute_uncertainty(evidence, num_classes).squeeze()
+                uncertainty = compute_uncertainty(evidence, num_classes).reshape(-1)
                 
                 # Separate by correctness
                 correct_mask = (predictions == target)
@@ -157,22 +170,15 @@ class UncertaintyVisualizer:
         
         with torch.no_grad():
             for data, target in loader:
-                data, target = data.to(device), target.to(device)
+                data, target = data.to(device), flatten_targets(target).to(device)
                 outputs = model(data)
                 
-                # Handle different output formats
-                if isinstance(outputs, tuple):
-                    # MixtureEDL: (evidence1, evidence2) or (evidence1, evidence2, gate_probs)
-                    evidence1, evidence2 = outputs[0], outputs[1]
-                    # Use average of both experts for visualization
-                    evidence = (evidence1 + evidence2) / 2
-                else:
-                    # Standard EDL: single evidence tensor
-                    evidence = outputs
+                # Handle different output formats (EDL / N-expert MixtureEDL)
+                evidence = self._extract_combined_evidence(outputs)
                 
                 # Get predictions and uncertainty
                 probs = compute_probability(evidence)
-                uncertainty = compute_uncertainty(evidence, num_classes).squeeze()
+                uncertainty = compute_uncertainty(evidence, num_classes).reshape(-1)
                 
                 if plot_class is not None:
                     prob = probs[:, plot_class]
@@ -298,21 +304,14 @@ class UncertaintyVisualizer:
         
         with torch.no_grad():
             for data, target in loader:
-                data, target = data.to(device), target.to(device)
+                data, target = data.to(device), flatten_targets(target).to(device)
                 outputs = model(data)
                 
-                # Handle different output formats
-                if isinstance(outputs, tuple):
-                    # MixtureEDL: (evidence1, evidence2) or (evidence1, evidence2, gate_probs)
-                    evidence1, evidence2 = outputs[0], outputs[1]
-                    # Use average of both experts for visualization
-                    evidence = (evidence1 + evidence2) / 2
-                else:
-                    # Standard EDL: single evidence tensor
-                    evidence = outputs
+                # Handle different output formats (EDL / N-expert MixtureEDL)
+                evidence = self._extract_combined_evidence(outputs)
                 
                 probs = compute_probability(evidence)
-                uncertainty = compute_uncertainty(evidence, num_classes).squeeze()
+                uncertainty = compute_uncertainty(evidence, num_classes).reshape(-1)
                 predictions = probs.argmax(dim=1)
                 correct = (predictions == target).float()
                 max_prob = probs.max(dim=1)[0]
@@ -430,18 +429,11 @@ class UncertaintyVisualizer:
         
         with torch.no_grad():
             for data, target in loader:
-                data, target = data.to(device), target.to(device)
+                data, target = data.to(device), flatten_targets(target).to(device)
                 outputs = model(data)
                 
-                # Handle different output formats
-                if isinstance(outputs, tuple):
-                    # MixtureEDL: (evidence1, evidence2) or (evidence1, evidence2, gate_probs)
-                    evidence1, evidence2 = outputs[0], outputs[1]
-                    # Use average of both experts for visualization
-                    evidence = (evidence1 + evidence2) / 2
-                else:
-                    # Standard EDL: single evidence tensor
-                    evidence = outputs
+                # Handle different output formats (EDL / N-expert MixtureEDL)
+                evidence = self._extract_combined_evidence(outputs)
                 
                 probs = compute_probability(evidence)
                 confidence = probs.max(dim=1)[0]
